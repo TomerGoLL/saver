@@ -1,0 +1,6 @@
+.git
+.github
+bin
+coverage
+*.tar
+**/.DS_Store

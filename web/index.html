@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description" content="Download a specific container image platform as a Docker archive." />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/assets/app.css" />
+    <title>Image Saver</title>
+  </head>
+  <body>
+    <main class="shell">
+      <header class="header">
+        <a class="brand" href="/" aria-label="Image Saver home">Image Saver</a>
+        <div class="header-actions">
+          <span class="local-badge">Local</span>
+          <button class="theme-toggle" type="button" data-theme-toggle aria-label="Toggle dark mode">
+            <span data-theme-dot aria-hidden="true">●</span>
+            <span data-theme-label>Dark</span>
+          </button>
+        </div>
+      </header>
+
+      <section class="page-heading">
+        <h1>Download a container image</h1>
+        <p>Choose an image and platform, then save it as a Docker archive.</p>
+      </section>
+
+      <form id="image-form" class="stack" method="post" autocomplete="off">
+        <section class="card" aria-label="Image download form">
+          <div class="section-heading">
+            <h2>Image</h2>
+            <button class="link-button" type="reset" data-reset>Reset</button>
+          </div>
+
+          <label for="reference">Image reference</label>
+          <div class="reference-row">
+            <input id="reference" name="reference" placeholder="ubuntu:24.04" spellcheck="false" autocapitalize="none" required />
+            <button class="primary" type="button" hx-post="/inspect" hx-include="#image-form" hx-target="#platform-panel" hx-swap="innerHTML">
+              Inspect
+            </button>
+          </div>
+          <p class="hint">Examples: ubuntu:24.04, ghcr.io/org/app:tag, or an image digest.</p>
+
+          <details class="auth-panel">
+            <summary>Registry authentication <span>Optional</span></summary>
+            <div class="auth-fields">
+              <div>
+                <label for="authMode">Authentication type</label>
+                <select id="authMode" name="authMode" data-auth-mode>
+                  <option value="anonymous">Anonymous</option>
+                  <option value="basic">Username + password / access token</option>
+                  <option value="bearer">Bearer token</option>
+                </select>
+              </div>
+
+              <div class="field-grid" data-auth-basic hidden>
+                <div>
+                  <label for="username">Username</label>
+                  <input id="username" name="username" autocomplete="off" />
+                </div>
+                <div>
+                  <label for="secret">Password or access token</label>
+                  <input id="secret" name="secret" type="password" autocomplete="new-password" />
+                </div>
+              </div>
+
+              <div data-auth-bearer hidden>
+                <label for="token">Bearer token</label>
+                <input id="token" name="token" type="password" autocomplete="new-password" />
+              </div>
+
+              <p class="hint">Credentials are kept in memory only.</p>
+            </div>
+          </details>
+        </section>
+
+        <section class="card" aria-label="Platform selection">
+          <div class="section-heading">
+            <h2>Platform</h2>
+          </div>
+          <div id="platform-panel">
+            <p class="empty-state">Inspect an image to view its available platforms.</p>
+          </div>
+        </section>
+      </form>
+
+      <footer class="footer">
+        Downloaded archives can be imported with <code>docker load</code>.
+      </footer>
+    </main>
+
+    <script src="/assets/htmx.min.js"></script>
+    <script src="/assets/app.js"></script>
+  </body>
+</html>

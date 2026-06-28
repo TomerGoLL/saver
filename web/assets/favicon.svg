@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <style>
+    .background { fill: #2864dc; }
+    .box { fill: none; stroke: #fff; }
+    @media (prefers-color-scheme: dark) {
+      .background { fill: #6f9cff; }
+      .box { stroke: #111315; }
+    }
+  </style>
+  <rect class="background" width="64" height="64" rx="14"/>
+  <g class="box" stroke-width="4" stroke-linejoin="round">
+    <path d="m15 18 17-8 17 8-17 8z"/>
+    <path d="m15 18v20l17 8 17-8V18"/>
+    <path d="M32 26v20"/>
+    <path d="M21 45v5h22v-5" stroke-linecap="round"/>
+  </g>
+</svg>

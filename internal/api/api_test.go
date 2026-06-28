@@ -1,0 +1,188 @@
+package api
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/go-containerregistry/pkg/name"
+	"saver/internal/download"
+	"saver/internal/registry"
+)
+
+func TestHealthHomeAndSecurityHeaders(t *testing.T) {
+	handler := testHandler(&fakeRegistry{})
+
+	health := httptest.NewRecorder()
+	handler.ServeHTTP(health, httptest.NewRequest(http.MethodGet, "/api/v1/health", nil))
+	if health.Code != http.StatusOK || health.Body.String() != "{\"status\":\"ok\"}\n" {
+		t.Fatalf("health response = %d %s", health.Code, health.Body.String())
+	}
+	if health.Header().Get("Cache-Control") != "no-store" || health.Header().Get("Content-Security-Policy") == "" {
+		t.Fatalf("security headers missing: %#v", health.Header())
+	}
+
+	home := httptest.NewRecorder()
+	handler.ServeHTTP(home, httptest.NewRequest(http.MethodGet, "/", nil))
+	if home.Code != http.StatusOK || !strings.Contains(home.Body.String(), "Image Saver") || !strings.Contains(home.Body.String(), "hx-post=\"/inspect\"") {
+		t.Fatalf("home response = %d %s", home.Code, home.Body.String())
+	}
+}
+
+func TestInspectValidatesOriginAndReturnsPlatformFragment(t *testing.T) {
+	fake := &fakeRegistry{inspection: &registry.Inspection{
+		Reference:  "index.docker.io/library/ubuntu:24.04",
+		RootDigest: "sha256:root",
+		MediaType:  "application/vnd.oci.image.index.v1+json",
+		Platforms: []registry.Platform{
+			{OS: "linux", Architecture: "amd64", ManifestDigest: "sha256:amd64"},
+			{OS: "linux", Architecture: "arm64", Variant: "v8", ManifestDigest: "sha256:arm64"},
+		},
+	}}
+	handler := testHandler(fake)
+
+	blocked := httptest.NewRequest(http.MethodPost, "/inspect", strings.NewReader("reference=ubuntu%3A24.04&authMode=anonymous"))
+	blocked.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	blocked.Header.Set("Origin", "https://attacker.example")
+	blockedResponse := httptest.NewRecorder()
+	handler.ServeHTTP(blockedResponse, blocked)
+	if blockedResponse.Code != http.StatusForbidden {
+		t.Fatalf("cross-origin status = %d", blockedResponse.Code)
+	}
+
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, formRequest(http.MethodPost, "/inspect", url.Values{
+		"reference": {"ubuntu:24.04"},
+		"authMode":  {"anonymous"},
+	}))
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "Operating system") || !strings.Contains(response.Body.String(), "platforms") {
+		t.Fatalf("inspect response = %d %s", response.Code, response.Body.String())
+	}
+	if fake.inspectedReference != "ubuntu:24.04" {
+		t.Fatalf("inspected reference = %q", fake.inspectedReference)
+	}
+}
+
+func TestInspectErrorReturnsInlineFragment(t *testing.T) {
+	handler := testHandler(&fakeRegistry{inspectError: &registry.Error{Kind: registry.ErrorUnauthorized, Err: io.EOF}})
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, formRequest(http.MethodPost, "/inspect", url.Values{
+		"reference": {"private/image"},
+		"authMode":  {"anonymous"},
+	}))
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `role="alert"`) {
+		t.Fatalf("error fragment = %d %s", response.Code, response.Body.String())
+	}
+}
+
+func TestPlatformOptionsFiltersByOS(t *testing.T) {
+	platforms := []registry.Platform{
+		{OS: "linux", Architecture: "amd64", ManifestDigest: "sha256:linux"},
+		{OS: "windows", Architecture: "amd64", OSVersion: "10.0.20348.0", ManifestDigest: "sha256:windows"},
+	}
+	response := httptest.NewRecorder()
+	testHandler(&fakeRegistry{}).ServeHTTP(response, formRequest(http.MethodPost, "/platform-options", url.Values{
+		"platforms": {encodePlatforms(platforms)},
+		"os":        {"windows"},
+	}))
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "10.0.20348.0") || strings.Contains(response.Body.String(), "sha256:linux") {
+		t.Fatalf("platform options = %d %s", response.Code, response.Body.String())
+	}
+}
+
+func TestCreateAndStreamDownloadIsSingleUse(t *testing.T) {
+	archiveRef, _ := name.NewTag("index.docker.io/library/ubuntu:24.04")
+	fake := &fakeRegistry{prepared: &registry.PreparedDownload{
+		ArchiveReference: archiveRef, Filename: "ubuntu-linux-amd64.tar",
+	}, archive: &registry.Archive{Reference: archiveRef, Size: int64(len("archive"))}}
+	handler := testHandler(fake)
+
+	platform := registry.Platform{OS: "linux", Architecture: "amd64", ManifestDigest: "sha256:child"}
+	createResponse := httptest.NewRecorder()
+	handler.ServeHTTP(createResponse, formRequest(http.MethodPost, "/downloads", url.Values{
+		"reference":  {"ubuntu:24.04"},
+		"rootDigest": {"sha256:root"},
+		"authMode":   {"anonymous"},
+		"platform":   {encodePlatform(platform)},
+	}))
+	if createResponse.Code != http.StatusSeeOther {
+		t.Fatalf("create response = %d %s", createResponse.Code, createResponse.Body.String())
+	}
+	location := createResponse.Header().Get("Location")
+	if !strings.HasPrefix(location, "/downloads/") {
+		t.Fatalf("download location = %q", location)
+	}
+	if fake.prepareRequest.ManifestDigest != "sha256:child" || fake.prepareRequest.Platform.Architecture != "amd64" {
+		t.Fatalf("prepare request = %#v", fake.prepareRequest)
+	}
+
+	downloadResponse := httptest.NewRecorder()
+	handler.ServeHTTP(downloadResponse, httptest.NewRequest(http.MethodGet, location, nil))
+	if downloadResponse.Code != http.StatusOK || downloadResponse.Body.String() != "archive" {
+		t.Fatalf("download response = %d %q", downloadResponse.Code, downloadResponse.Body.String())
+	}
+	if downloadResponse.Header().Get("Content-Length") != "7" || !strings.Contains(downloadResponse.Header().Get("Content-Disposition"), "ubuntu-linux-amd64.tar") {
+		t.Fatalf("download headers = %#v", downloadResponse.Header())
+	}
+
+	reused := httptest.NewRecorder()
+	handler.ServeHTTP(reused, httptest.NewRequest(http.MethodGet, location, nil))
+	if reused.Code != http.StatusGone {
+		t.Fatalf("reused download status = %d", reused.Code)
+	}
+}
+
+func TestCreateDownloadRejectsMissingPlatform(t *testing.T) {
+	response := httptest.NewRecorder()
+	testHandler(&fakeRegistry{}).ServeHTTP(response, formRequest(http.MethodPost, "/downloads", url.Values{
+		"reference":  {"ubuntu:24.04"},
+		"rootDigest": {"sha256:root"},
+	}))
+	if response.Code != http.StatusUnprocessableEntity || !strings.Contains(response.Body.String(), "Choose an operating system") {
+		t.Fatalf("missing platform response = %d %s", response.Code, response.Body.String())
+	}
+}
+
+func testHandler(fake *fakeRegistry) http.Handler {
+	return New(fake, download.NewStore(time.Minute, 2), slog.New(slog.NewTextHandler(io.Discard, nil)))
+}
+
+func formRequest(method, target string, values url.Values) *http.Request {
+	request := httptest.NewRequest(method, target, strings.NewReader(values.Encode()))
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	return request
+}
+
+type fakeRegistry struct {
+	inspection         *registry.Inspection
+	inspectError       error
+	inspectedReference string
+	prepareRequest     registry.PrepareRequest
+	prepared           *registry.PreparedDownload
+	archive            *registry.Archive
+}
+
+func (f *fakeRegistry) Inspect(_ context.Context, reference string, _ registry.Auth) (*registry.Inspection, error) {
+	f.inspectedReference = reference
+	return f.inspection, f.inspectError
+}
+
+func (f *fakeRegistry) Prepare(_ context.Context, request registry.PrepareRequest) (*registry.PreparedDownload, error) {
+	f.prepareRequest = request
+	return f.prepared, nil
+}
+
+func (f *fakeRegistry) Open(_ context.Context, _ *registry.PreparedDownload) (*registry.Archive, error) {
+	return f.archive, nil
+}
+
+func (f *fakeRegistry) WriteArchive(_ *registry.Archive, writer io.Writer) error {
+	_, err := io.WriteString(writer, "archive")
+	return err
+}
