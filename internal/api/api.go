@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"path"
@@ -113,7 +114,7 @@ func (h *Handler) serveEmbedded(w http.ResponseWriter, name, contentType string)
 
 func (h *Handler) inspect(w http.ResponseWriter, r *http.Request) {
 	if !sameOrigin(r) {
-		writeFragment(w, http.StatusForbidden, errorFragment("The request origin is not allowed."))
+		writeFragment(w, http.StatusForbidden, errorFragment(originErrorMessage(r)))
 		return
 	}
 	if err := parseForm(w, r); err != nil {
@@ -133,7 +134,7 @@ func (h *Handler) inspect(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) platformOptions(w http.ResponseWriter, r *http.Request) {
 	if !sameOrigin(r) {
-		writeFragment(w, http.StatusForbidden, errorFragment("The request origin is not allowed."))
+		writeFragment(w, http.StatusForbidden, errorFragment(originErrorMessage(r)))
 		return
 	}
 	if err := parseForm(w, r); err != nil {
@@ -150,7 +151,7 @@ func (h *Handler) platformOptions(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) createDownload(w http.ResponseWriter, r *http.Request) {
 	if !sameOrigin(r) {
-		writeErrorPage(w, http.StatusForbidden, "The request origin is not allowed.")
+		writeErrorPage(w, http.StatusForbidden, originErrorMessage(r))
 		return
 	}
 	if err := parseForm(w, r); err != nil {
@@ -514,8 +515,49 @@ func sameOrigin(r *http.Request) bool {
 	if origin == "" {
 		return true
 	}
+	if origin == "null" {
+		return isLocalHost(hostWithoutPort(r.Host))
+	}
 	parsed, err := url.Parse(origin)
-	return err == nil && parsed.Host == r.Host && (parsed.Scheme == "http" || parsed.Scheme == "https")
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return false
+	}
+	if parsed.Host == r.Host {
+		return true
+	}
+	return isLocalHost(hostWithoutPort(parsed.Host)) && isLocalHost(hostWithoutPort(r.Host))
+}
+
+func originErrorMessage(r *http.Request) string {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		origin = "(none)"
+	}
+	return fmt.Sprintf("The request origin is not allowed. Origin: %s. Host: %s.", origin, r.Host)
+}
+
+func hostWithoutPort(value string) string {
+	host, _, err := net.SplitHostPort(value)
+	if err == nil {
+		return strings.Trim(host, "[]")
+	}
+	if strings.Count(value, ":") > 1 {
+		return strings.Trim(value, "[]")
+	}
+	host, _, found := strings.Cut(value, ":")
+	if found {
+		return strings.Trim(host, "[]")
+	}
+	return strings.Trim(value, "[]")
+}
+
+func isLocalHost(host string) bool {
+	host = strings.Trim(strings.ToLower(host), ".")
+	if host == "localhost" || host == "0.0.0.0" || host == "::" || host == "::1" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func isHTMX(r *http.Request) bool {

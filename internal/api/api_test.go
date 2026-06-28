@@ -69,6 +69,34 @@ func TestInspectValidatesOriginAndReturnsPlatformFragment(t *testing.T) {
 	}
 }
 
+func TestSameOriginAllowsLocalAliases(t *testing.T) {
+	tests := []struct {
+		name   string
+		host   string
+		origin string
+		allow  bool
+	}{
+		{name: "exact", host: "127.0.0.1:8080", origin: "http://127.0.0.1:8080", allow: true},
+		{name: "localhost to ipv4", host: "127.0.0.1:8080", origin: "http://localhost:8080", allow: true},
+		{name: "ipv4 to localhost", host: "localhost:8080", origin: "http://127.0.0.1:8080", allow: true},
+		{name: "ipv6 loopback", host: "[::1]:8080", origin: "http://localhost:8080", allow: true},
+		{name: "different loopback port", host: "127.0.0.1:8080", origin: "http://localhost:5173", allow: true},
+		{name: "null origin to local app", host: "127.0.0.1:8080", origin: "null", allow: true},
+		{name: "null origin to external host", host: "example.com", origin: "null", allow: false},
+		{name: "external", host: "127.0.0.1:8080", origin: "https://attacker.example", allow: false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodPost, "/downloads", nil)
+			request.Host = test.host
+			request.Header.Set("Origin", test.origin)
+			if sameOrigin(request) != test.allow {
+				t.Fatalf("sameOrigin(%q, %q) = %v", test.host, test.origin, !test.allow)
+			}
+		})
+	}
+}
+
 func TestInspectErrorReturnsInlineFragment(t *testing.T) {
 	handler := testHandler(&fakeRegistry{inspectError: &registry.Error{Kind: registry.ErrorUnauthorized, Err: io.EOF}})
 	response := httptest.NewRecorder()
