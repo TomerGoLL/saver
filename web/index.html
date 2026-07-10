@@ -4,6 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="description" content="Download a specific container image platform as a Docker archive." />
+    <meta name="htmx-config" content='{"includeIndicatorStyles":false}' />
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="/assets/app.css" />
     <title>Image Saver</title>
@@ -57,17 +58,17 @@
               <div class="field-grid" data-auth-basic hidden>
                 <div>
                   <label for="username">Username</label>
-                  <input id="username" name="username" autocomplete="off" />
+                  <input id="username" name="username" autocomplete="off" disabled />
                 </div>
                 <div>
                   <label for="secret">Password or access token</label>
-                  <input id="secret" name="secret" type="password" autocomplete="new-password" />
+                  <input id="secret" name="secret" type="password" autocomplete="new-password" disabled />
                 </div>
               </div>
 
               <div data-auth-bearer hidden>
                 <label for="token">Bearer token</label>
-                <input id="token" name="token" type="password" autocomplete="new-password" />
+                <input id="token" name="token" type="password" autocomplete="new-password" disabled />
               </div>
 
               <p class="hint">Credentials are kept in memory only.</p>
@@ -84,6 +85,7 @@
           </div>
         </section>
       </form>
+      <form id="platform-options-form" hidden></form>
 
       <footer class="footer">
         Downloaded archives can be imported with <code>docker load</code>.

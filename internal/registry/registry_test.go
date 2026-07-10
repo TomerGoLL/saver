@@ -3,9 +3,11 @@ package registry
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -17,6 +19,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/random"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
 )
 
@@ -44,6 +47,94 @@ func TestParseReference(t *testing.T) {
 		if _, err := ParseReference(input); err == nil {
 			t.Errorf("ParseReference(%q) unexpectedly succeeded", input)
 		}
+	}
+}
+
+func TestInspectSinglePlatformImage(t *testing.T) {
+	server := httptest.NewServer(registryserver.New())
+	defer server.Close()
+	host := strings.TrimPrefix(server.URL, "http://")
+	ref, _ := name.NewTag(host+"/demo/single:latest", name.Insecure)
+	image := imageForPlatform(t, "linux", "amd64", "")
+	options := []remote.Option{remote.WithAuth(authn.Anonymous), remote.WithTransport(http.DefaultTransport)}
+	if err := remote.Write(ref, image, options...); err != nil {
+		t.Fatal(err)
+	}
+	inspection, err := (&Client{transport: http.DefaultTransport}).Inspect(context.Background(), ref.Name(), Auth{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(inspection.Platforms) != 1 || inspection.Platforms[0].Architecture != "amd64" {
+		t.Fatalf("unexpected platforms: %#v", inspection.Platforms)
+	}
+}
+
+func TestInspectRejectsTooManyPlatforms(t *testing.T) {
+	server := httptest.NewServer(registryserver.New())
+	defer server.Close()
+	host := strings.TrimPrefix(server.URL, "http://")
+	ref, _ := name.NewTag(host+"/demo/many:latest", name.Insecure)
+	additions := make([]mutate.IndexAddendum, 0, maxPlatforms+1)
+	for i := 0; i <= maxPlatforms; i++ {
+		additions = append(additions, mutate.IndexAddendum{
+			Add: empty.Image,
+			Descriptor: v1.Descriptor{Platform: &v1.Platform{
+				OS: "linux", Architecture: "arch-" + strconv.Itoa(i),
+			}},
+		})
+	}
+	index := mutate.AppendManifests(empty.Index, additions...)
+	options := []remote.Option{remote.WithAuth(authn.Anonymous), remote.WithTransport(http.DefaultTransport)}
+	if err := remote.WriteIndex(ref, index, options...); err != nil {
+		t.Fatal(err)
+	}
+	_, err := (&Client{transport: http.DefaultTransport}).Inspect(context.Background(), ref.Name(), Auth{})
+	if !IsKind(err, ErrorUnsupported) || !strings.Contains(err.Error(), "too many") {
+		t.Fatalf("Inspect error = %v", err)
+	}
+}
+
+func TestInspectRejectsOversizedPlatformMetadata(t *testing.T) {
+	server := httptest.NewServer(registryserver.New())
+	defer server.Close()
+	host := strings.TrimPrefix(server.URL, "http://")
+	ref, _ := name.NewTag(host+"/demo/oversized:latest", name.Insecure)
+	index := mutate.AppendManifests(empty.Index, mutate.IndexAddendum{
+		Add: empty.Image,
+		Descriptor: v1.Descriptor{Platform: &v1.Platform{
+			OS: "linux", Architecture: strings.Repeat("a", maxPlatformFieldLen+1),
+		}},
+	})
+	options := []remote.Option{remote.WithAuth(authn.Anonymous), remote.WithTransport(http.DefaultTransport)}
+	if err := remote.WriteIndex(ref, index, options...); err != nil {
+		t.Fatal(err)
+	}
+	_, err := (&Client{transport: http.DefaultTransport}).Inspect(context.Background(), ref.Name(), Auth{})
+	if !IsKind(err, ErrorUnsupported) || !strings.Contains(err.Error(), "metadata") {
+		t.Fatalf("Inspect error = %v", err)
+	}
+}
+
+func TestPlatformMetadataBoundsAndRateLimitClassification(t *testing.T) {
+	platform := Platform{OS: "linux", Architecture: strings.Repeat("a", maxPlatformFieldLen+1)}
+	if platform.valid() || !platform.oversized() {
+		t.Fatalf("oversized platform unexpectedly valid: %#v", platform)
+	}
+	err := classifyRemote(&transport.Error{StatusCode: http.StatusTooManyRequests})
+	if !IsKind(err, ErrorRateLimited) {
+		t.Fatalf("classifyRemote error = %v", err)
+	}
+}
+
+func TestContextWriterStopsAfterCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var output bytes.Buffer
+	if _, err := (&contextWriter{ctx: ctx, writer: &output}).Write([]byte("data")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Write error = %v", err)
+	}
+	if output.Len() != 0 {
+		t.Fatalf("canceled writer wrote %d bytes", output.Len())
 	}
 }
 
@@ -119,7 +210,7 @@ func TestInspectPrepareAndWriteMultiPlatformArchive(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 	var output bytes.Buffer
-	if err := client.WriteArchive(archive, &output); err != nil {
+	if err := client.WriteArchive(context.Background(), archive, &output); err != nil {
 		t.Fatalf("WriteArchive: %v", err)
 	}
 	if int64(output.Len()) != archive.Size {

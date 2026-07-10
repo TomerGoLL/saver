@@ -34,6 +34,31 @@ func TestStoreTokensAreSingleUseAndExpire(t *testing.T) {
 	}
 }
 
+func TestStoreExpiresJobsWithoutFurtherAccess(t *testing.T) {
+	store := NewStore(10*time.Millisecond, 1)
+	prepared := &registry.PreparedDownload{
+		Filename: "private.tar",
+		Auth:     registry.Auth{Mode: "bearer", Token: "sensitive"},
+	}
+	if _, _, err := store.Create(prepared); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for {
+		store.mu.Lock()
+		remaining := len(store.jobs)
+		store.mu.Unlock()
+		if remaining == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("expired job and credentials remained in the store")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func TestStoreConcurrencyLimit(t *testing.T) {
 	store := NewStore(time.Minute, 1)
 	release, err := store.Acquire()

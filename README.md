@@ -27,7 +27,7 @@ Bind the port to `127.0.0.1`. Image Saver is intended as a trusted local tool, n
 
 Requirements:
 
-- Go 1.26, or a Go installation with automatic toolchain downloads enabled
+- Go 1.26.5, or a Go installation with automatic toolchain downloads enabled
 
 Run the server:
 
@@ -47,8 +47,12 @@ Configuration:
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `SAVER_ADDRESS` | `:8080` | HTTP listen address |
+| `SAVER_ADDRESS` | `127.0.0.1:8080` locally; `:8080` in the image | HTTP listen address |
 | `SAVER_MAX_DOWNLOADS` | `2` | Maximum simultaneous archive streams |
+| `SAVER_DOWNLOAD_TIMEOUT` | `1h` | Maximum duration of one archive download |
+| `SAVER_SHUTDOWN_TIMEOUT` | `30s` | Grace period for active requests after SIGINT or SIGTERM |
+
+Invalid non-empty configuration values stop the application with an error instead of silently falling back to defaults. The container healthcheck uses the port from `SAVER_ADDRESS`; wildcard listen hosts are checked through `127.0.0.1`.
 
 ## Frontend
 
@@ -81,7 +85,10 @@ Image Saver accepts Docker Hub shorthand, fully qualified registry references, t
 - Downloads are pinned to the inspected root and child manifest digests, so a mutable tag cannot silently change between inspection and download.
 - Archives stream directly from registry to browser without storing the complete image in memory or on disk.
 - The browser receives the expected archive length when it can be calculated. Failed upstream transfers therefore appear as incomplete downloads.
+- A download may run for at most one hour by default. This bound is configurable with `SAVER_DOWNLOAD_TIMEOUT`.
 - Download links are random, single-use, memory-only tokens that expire after 60 seconds.
+
+On SIGINT or SIGTERM, Image Saver stops accepting new connections and gives active requests 30 seconds to finish before forcing shutdown. This grace period is separate from the per-download limit.
 
 ## Troubleshooting
 

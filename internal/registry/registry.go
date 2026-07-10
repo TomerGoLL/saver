@@ -27,7 +27,13 @@ const (
 	ErrorForbidden        ErrorKind = "forbidden"
 	ErrorUnsupported      ErrorKind = "unsupported"
 	ErrorPlatform         ErrorKind = "platform"
+	ErrorRateLimited      ErrorKind = "rate_limited"
 	ErrorRemote           ErrorKind = "remote"
+)
+
+const (
+	maxPlatforms        = 128
+	maxPlatformFieldLen = 128
 )
 
 type Error struct {
@@ -82,7 +88,12 @@ func (p Platform) key() string {
 }
 
 func (p Platform) valid() bool {
-	return p.OS != "" && p.Architecture != "" && p.OS != "unknown" && p.Architecture != "unknown"
+	return p.OS != "" && p.Architecture != "" && p.OS != "unknown" && p.Architecture != "unknown" && !p.oversized()
+}
+
+func (p Platform) oversized() bool {
+	return len(p.OS) > maxPlatformFieldLen || len(p.Architecture) > maxPlatformFieldLen ||
+		len(p.Variant) > maxPlatformFieldLen || len(p.OSVersion) > maxPlatformFieldLen
 }
 
 func platformFromV1(p *v1.Platform, digest string) Platform {
@@ -184,8 +195,14 @@ func (c *Client) Inspect(ctx context.Context, raw string, auth Auth) (*Inspectio
 		seen := make(map[string]bool)
 		for _, child := range manifest.Manifests {
 			p := platformFromV1(child.Platform, child.Digest.String())
+			if p.oversized() {
+				return nil, &Error{Kind: ErrorUnsupported, Err: errors.New("image platform metadata is too large")}
+			}
 			if !p.valid() || seen[p.key()] {
 				continue
+			}
+			if len(result.Platforms) == maxPlatforms {
+				return nil, &Error{Kind: ErrorUnsupported, Err: errors.New("image contains too many runnable platforms")}
 			}
 			seen[p.key()] = true
 			result.Platforms = append(result.Platforms, p)
@@ -200,6 +217,9 @@ func (c *Client) Inspect(ctx context.Context, raw string, auth Auth) (*Inspectio
 			return nil, &Error{Kind: ErrorRemote, Err: fmt.Errorf("read image configuration: %w", err)}
 		}
 		p := platformFromV1(config.Platform(), descriptor.Digest.String())
+		if p.oversized() {
+			return nil, &Error{Kind: ErrorUnsupported, Err: errors.New("image platform metadata is too large")}
+		}
 		if p.valid() {
 			result.Platforms = []Platform{p}
 		}
@@ -303,9 +323,23 @@ func (c *Client) Open(ctx context.Context, prepared *PreparedDownload) (*Archive
 	return &Archive{Reference: prepared.ArchiveReference, Image: image, Size: size}, nil
 }
 
-func (c *Client) WriteArchive(archive *Archive, writer io.Writer) error {
-	if err := tarball.Write(archive.Reference, archive.Image, writer); err != nil {
+func (c *Client) WriteArchive(ctx context.Context, archive *Archive, writer io.Writer) error {
+	if err := tarball.Write(archive.Reference, archive.Image, &contextWriter{ctx: ctx, writer: writer}); err != nil {
 		return &Error{Kind: ErrorRemote, Err: fmt.Errorf("stream archive: %w", err)}
 	}
 	return nil
+}
+
+type contextWriter struct {
+	ctx    context.Context
+	writer io.Writer
+}
+
+func (w *contextWriter) Write(p []byte) (int, error) {
+	select {
+	case <-w.ctx.Done():
+		return 0, w.ctx.Err()
+	default:
+		return w.writer.Write(p)
+	}
 }

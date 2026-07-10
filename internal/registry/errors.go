@@ -17,6 +17,8 @@ func classifyRemote(err error) error {
 			return &Error{Kind: ErrorForbidden, Err: errors.New("registry access was denied")}
 		case http.StatusNotFound:
 			return &Error{Kind: ErrorNotFound, Err: errors.New("image or manifest was not found")}
+		case http.StatusTooManyRequests:
+			return &Error{Kind: ErrorRateLimited, Err: errors.New("the registry rate limit was exceeded; wait and try again")}
 		}
 	}
 	return &Error{Kind: ErrorRemote, Err: err}

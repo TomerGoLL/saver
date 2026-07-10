@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	stdhtml "html"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -16,6 +15,7 @@ import (
 	"net/url"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,17 +30,34 @@ type Registry interface {
 	Inspect(context.Context, string, registry.Auth) (*registry.Inspection, error)
 	Prepare(context.Context, registry.PrepareRequest) (*registry.PreparedDownload, error)
 	Open(context.Context, *registry.PreparedDownload) (*registry.Archive, error)
-	WriteArchive(*registry.Archive, io.Writer) error
+	WriteArchive(context.Context, *registry.Archive, io.Writer) error
+}
+
+type Config struct {
+	RegistryTimeout time.Duration
+	DownloadTimeout time.Duration
+}
+
+func DefaultConfig() Config {
+	return Config{RegistryTimeout: 30 * time.Second, DownloadTimeout: time.Hour}
 }
 
 type Handler struct {
 	registry Registry
 	jobs     *download.Store
 	logger   *slog.Logger
+	config   Config
 }
 
-func New(registryClient Registry, jobs *download.Store, logger *slog.Logger) http.Handler {
-	h := &Handler{registry: registryClient, jobs: jobs, logger: logger}
+func New(registryClient Registry, jobs *download.Store, logger *slog.Logger, config Config) http.Handler {
+	defaults := DefaultConfig()
+	if config.RegistryTimeout <= 0 {
+		config.RegistryTimeout = defaults.RegistryTimeout
+	}
+	if config.DownloadTimeout <= 0 {
+		config.DownloadTimeout = defaults.DownloadTimeout
+	}
+	h := &Handler{registry: registryClient, jobs: jobs, logger: logger, config: config}
 	return h.securityHeaders(h.routes())
 }
 
@@ -61,7 +78,8 @@ func (h *Handler) securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
-		if strings.HasPrefix(r.URL.Path, "/api/") || isHTMX(r) {
+		if r.Method != http.MethodGet || strings.HasPrefix(r.URL.Path, "/api/") ||
+			strings.HasPrefix(r.URL.Path, "/downloads/") || isHTMX(r) {
 			w.Header().Set("Cache-Control", "no-store")
 		}
 		next.ServeHTTP(w, r)
@@ -74,7 +92,7 @@ func (h *Handler) health(w http.ResponseWriter, _ *http.Request) {
 
 func (h *Handler) static(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/api/") {
-		writeErrorPage(w, http.StatusNotFound, "The requested API endpoint does not exist.")
+		h.writeErrorPage(w, http.StatusNotFound, "The requested API endpoint does not exist.")
 		return
 	}
 
@@ -114,57 +132,67 @@ func (h *Handler) serveEmbedded(w http.ResponseWriter, name, contentType string)
 
 func (h *Handler) inspect(w http.ResponseWriter, r *http.Request) {
 	if !sameOrigin(r) {
-		writeFragment(w, http.StatusForbidden, errorFragment(originErrorMessage(r)))
+		h.writeInlineError(w, http.StatusForbidden, originErrorMessage(r))
 		return
 	}
 	if err := parseForm(w, r); err != nil {
-		writeFragment(w, http.StatusOK, errorFragment(err.Error()))
+		h.writeInlineError(w, http.StatusOK, err.Error())
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), h.config.RegistryTimeout)
 	defer cancel()
 	result, err := h.registry.Inspect(ctx, r.FormValue("reference"), authFromForm(r))
 	if err != nil {
-		writeFragment(w, http.StatusOK, errorFragment(h.registryMessage(err, ctx)))
+		h.writeInlineError(w, http.StatusOK, h.registryMessage(err, ctx))
 		return
 	}
-	writeFragment(w, http.StatusOK, h.platformPanel(result))
+	fragment, err := renderPlatformPanel(result)
+	if err != nil {
+		h.templateError(w, err)
+		return
+	}
+	writeFragment(w, http.StatusOK, fragment)
 }
 
 func (h *Handler) platformOptions(w http.ResponseWriter, r *http.Request) {
 	if !sameOrigin(r) {
-		writeFragment(w, http.StatusForbidden, errorFragment(originErrorMessage(r)))
+		h.writeInlineError(w, http.StatusForbidden, originErrorMessage(r))
 		return
 	}
 	if err := parseForm(w, r); err != nil {
-		writeFragment(w, http.StatusOK, errorFragment(err.Error()))
+		h.writeInlineError(w, http.StatusOK, err.Error())
 		return
 	}
 	platforms, err := decodePlatforms(r.FormValue("platforms"))
 	if err != nil {
-		writeFragment(w, http.StatusOK, errorFragment("Inspect the image again before choosing a platform."))
+		h.writeInlineError(w, http.StatusOK, "Inspect the image again before choosing a platform.")
 		return
 	}
-	writeFragment(w, http.StatusOK, architectureField(platforms, r.FormValue("os"), ""))
+	fragment, err := renderArchitecture(platforms, r.FormValue("os"), "")
+	if err != nil {
+		h.templateError(w, err)
+		return
+	}
+	writeFragment(w, http.StatusOK, fragment)
 }
 
 func (h *Handler) createDownload(w http.ResponseWriter, r *http.Request) {
 	if !sameOrigin(r) {
-		writeErrorPage(w, http.StatusForbidden, originErrorMessage(r))
+		h.writeErrorPage(w, http.StatusForbidden, originErrorMessage(r))
 		return
 	}
 	if err := parseForm(w, r); err != nil {
-		writeErrorPage(w, http.StatusBadRequest, err.Error())
+		h.writeErrorPage(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	selected, err := decodePlatform(r.FormValue("platform"))
 	if err != nil {
-		writeErrorPage(w, http.StatusUnprocessableEntity, "Choose an operating system and CPU architecture before downloading.")
+		h.writeErrorPage(w, http.StatusUnprocessableEntity, "Choose an operating system and CPU architecture before downloading.")
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), h.config.RegistryTimeout)
 	defer cancel()
 	prepared, err := h.registry.Prepare(ctx, registry.PrepareRequest{
 		Reference:      r.FormValue("reference"),
@@ -174,34 +202,44 @@ func (h *Handler) createDownload(w http.ResponseWriter, r *http.Request) {
 		Auth:           authFromForm(r),
 	})
 	if err != nil {
-		writeErrorPage(w, statusForRegistryError(err, ctx), h.registryMessage(err, ctx))
+		h.writeErrorPage(w, statusForRegistryError(err, ctx), h.registryMessage(err, ctx))
 		return
 	}
 	token, _, err := h.jobs.Create(prepared)
 	if err != nil {
 		h.logger.Error("failed to create download job", "error", err)
-		writeErrorPage(w, http.StatusInternalServerError, "The download could not be prepared.")
+		h.writeErrorPage(w, http.StatusInternalServerError, "The download could not be prepared.")
 		return
 	}
 	http.Redirect(w, r, "/downloads/"+url.PathEscape(token), http.StatusSeeOther)
 }
 
 func (h *Handler) streamDownload(w http.ResponseWriter, r *http.Request) {
-	job, err := h.jobs.Claim(r.PathValue("token"))
-	if err != nil {
-		writeErrorPage(w, http.StatusGone, "The download link was already used or has expired.")
-		return
-	}
 	release, err := h.jobs.Acquire()
 	if err != nil {
-		writeErrorPage(w, http.StatusTooManyRequests, "Two downloads are already active. Try again when one completes.")
+		w.Header().Set("Retry-After", "2")
+		h.writeErrorPage(w, http.StatusTooManyRequests, "The maximum number of downloads is already active. Try again when one completes.")
 		return
 	}
 	defer release()
-
-	archive, err := h.registry.Open(r.Context(), job.Prepared)
+	job, err := h.jobs.Claim(r.PathValue("token"))
 	if err != nil {
-		writeErrorPage(w, statusForRegistryError(err, r.Context()), h.registryMessage(err, r.Context()))
+		h.writeErrorPage(w, http.StatusGone, "The download link was already used or has expired.")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), h.config.DownloadTimeout)
+	defer cancel()
+	if deadline, ok := ctx.Deadline(); ok {
+		if err := http.NewResponseController(w).SetWriteDeadline(deadline); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			h.logger.Warn("failed to set archive write deadline", "error", err)
+		}
+	}
+	started := time.Now()
+
+	archive, err := h.registry.Open(ctx, job.Prepared)
+	if err != nil {
+		h.writeErrorPage(w, statusForRegistryError(err, ctx), h.registryMessage(err, ctx))
 		return
 	}
 	disposition := mime.FormatMediaType("attachment", map[string]string{"filename": job.Prepared.Filename})
@@ -211,151 +249,18 @@ func (h *Handler) streamDownload(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", fmt.Sprintf("%d", archive.Size))
 	}
 	w.WriteHeader(http.StatusOK)
-	if err := h.registry.WriteArchive(archive, w); err != nil {
-		h.logger.Warn("archive stream ended before completion", "error", err)
-	}
-}
-
-func (h *Handler) platformPanel(result *registry.Inspection) string {
-	platforms := result.Platforms
-	selectedOS := ""
-	selectedPlatform := ""
-	if len(platforms) == 1 {
-		selectedOS = platforms[0].OS
-		selectedPlatform = encodePlatform(platforms[0])
-	}
-
-	var b strings.Builder
-	// language=HTML
-	fmt.Fprintf(&b, htmlFragment(`
-<div class="platform-result">
-  <input type="hidden" name="rootDigest" value="%s">
-  <input type="hidden" name="mediaType" value="%s">
-  <input type="hidden" name="platforms" value="%s">
-
-  <div class="image-meta">
-    <div class="meta-row">
-      <span>Image</span>
-      <strong title="%s">%s</strong>
-    </div>
-    <div class="meta-row">
-      <span>Digest</span>
-      <code title="%s">%s</code>
-    </div>
-    <div class="meta-row">
-      <span>Type</span>
-      <code title="%s">%s</code>
-    </div>
-  </div>
-
-  <div class="selector-grid">
-    <div>
-      <label for="os">Operating system</label>
-      <select id="os" name="os" hx-post="/platform-options" hx-include="#image-form" hx-target="#architecture-field" hx-swap="innerHTML">
-`),
-		htmlAttr(result.RootDigest),
-		htmlAttr(result.MediaType),
-		htmlAttr(encodePlatforms(platforms)),
-		htmlAttr(result.Reference),
-		htmlText(result.Reference),
-		htmlAttr(result.RootDigest),
-		htmlText(shortDigest(result.RootDigest)),
-		htmlAttr(result.MediaType),
-		htmlText(shortMediaType(result.MediaType)),
-	)
-	if selectedOS == "" {
-		// language=HTML
-		b.WriteString(htmlFragment(`<option value="">Choose OS</option>`))
-	}
-	for _, os := range uniqueOS(platforms) {
-		selected := ""
-		if os == selectedOS {
-			selected = ` selected`
+	if err := h.registry.WriteArchive(ctx, archive, w); err != nil {
+		switch {
+		case errors.Is(ctx.Err(), context.DeadlineExceeded):
+			h.logger.Warn("archive stream timed out", "duration", time.Since(started), "error", err)
+		case errors.Is(ctx.Err(), context.Canceled):
+			h.logger.Info("archive stream canceled", "duration", time.Since(started))
+		default:
+			h.logger.Warn("archive stream ended before completion", "duration", time.Since(started), "error", err)
 		}
-		// language=HTML
-		fmt.Fprintf(&b, htmlFragment(`<option value="%s"%s>%s</option>`), htmlAttr(os), selected, htmlText(os))
+		return
 	}
-	// language=HTML
-	b.WriteString(htmlFragment(`
-      </select>
-    </div>
-    <div id="architecture-field">
-`))
-	b.WriteString(architectureField(platforms, selectedOS, selectedPlatform))
-	// language=HTML
-	b.WriteString(htmlFragment(`
-    </div>
-  </div>
-  <button class="primary" type="submit" formaction="/downloads" formmethod="post" data-download-button disabled>Download .tar</button>
-</div>
-`))
-	return b.String()
-}
-
-func architectureField(platforms []registry.Platform, selectedOS, selectedPlatform string) string {
-	var b strings.Builder
-	disabled := ""
-	if selectedOS == "" {
-		disabled = " disabled"
-	}
-	// language=HTML
-	fmt.Fprintf(&b, htmlFragment(`
-<label for="platform">CPU architecture</label>
-<select id="platform" name="platform"%s>
-  <option value="">Choose architecture</option>
-`), disabled)
-	for _, platform := range platforms {
-		if platform.OS != selectedOS {
-			continue
-		}
-		value := encodePlatform(platform)
-		selected := ""
-		if value == selectedPlatform {
-			selected = ` selected`
-		}
-		// language=HTML
-		fmt.Fprintf(&b, htmlFragment(`<option value="%s"%s>%s</option>`), htmlAttr(value), selected, htmlText(platformLabel(platform)))
-	}
-	// language=HTML
-	b.WriteString(htmlFragment(`
-</select>
-`))
-	return b.String()
-}
-
-func errorFragment(message string) string {
-	// language=HTML
-	return fmt.Sprintf(htmlFragment(`
-<div class="error" role="alert">
-  %s
-</div>
-`), htmlText(message))
-}
-
-func writeErrorPage(w http.ResponseWriter, status int, message string) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(status)
-	// language=HTML
-	_, _ = fmt.Fprintf(w, htmlFragment(`<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>Image Saver</title>
-    <link rel="stylesheet" href="/assets/app.css">
-  </head>
-  <body>
-    <main class="error-page">
-      <div class="error" role="alert">
-        %s
-      </div>
-      <p>
-        <a href="/">Back to Image Saver</a>
-      </p>
-    </main>
-  </body>
-</html>
-`), htmlText(message))
+	h.logger.Info("archive stream completed", "duration", time.Since(started), "bytes", archive.Size)
 }
 
 func (h *Handler) registryMessage(err error, ctx context.Context) string {
@@ -376,6 +281,8 @@ func (h *Handler) registryMessage(err error, ctx context.Context) string {
 	case registry.IsKind(err, registry.ErrorUnsupported):
 		return err.Error()
 	case registry.IsKind(err, registry.ErrorPlatform):
+		return err.Error()
+	case registry.IsKind(err, registry.ErrorRateLimited):
 		return err.Error()
 	default:
 		h.logger.Warn("registry request failed", "error", err)
@@ -398,6 +305,8 @@ func statusForRegistryError(err error, ctx context.Context) int {
 		return http.StatusNotFound
 	case registry.IsKind(err, registry.ErrorUnsupported), registry.IsKind(err, registry.ErrorPlatform):
 		return http.StatusUnprocessableEntity
+	case registry.IsKind(err, registry.ErrorRateLimited):
+		return http.StatusTooManyRequests
 	default:
 		return http.StatusBadGateway
 	}
@@ -511,21 +420,32 @@ func writeFragment(w http.ResponseWriter, status int, fragment string) {
 }
 
 func sameOrigin(r *http.Request) bool {
+	requestScheme := "http"
+	if r.TLS != nil {
+		requestScheme = "https"
+	}
+	requestHost, requestPort, ok := normalizedHostPort(r.Host, requestScheme)
+	if !ok || !isLocalHost(requestHost) {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+		return false
+	}
 	origin := r.Header.Get("Origin")
 	if origin == "" {
 		return true
 	}
 	if origin == "null" {
-		return isLocalHost(hostWithoutPort(r.Host))
-	}
-	parsed, err := url.Parse(origin)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 		return false
 	}
-	if parsed.Host == r.Host {
-		return true
+	parsed, err := url.Parse(origin)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
+		parsed.Scheme != requestScheme || parsed.User != nil || parsed.Path != "" ||
+		parsed.RawQuery != "" || parsed.Fragment != "" {
+		return false
 	}
-	return isLocalHost(hostWithoutPort(parsed.Host)) && isLocalHost(hostWithoutPort(r.Host))
+	originHost, originPort, ok := normalizedHostPort(parsed.Host, parsed.Scheme)
+	return ok && isLocalHost(originHost) && originPort == requestPort
 }
 
 func originErrorMessage(r *http.Request) string {
@@ -536,24 +456,33 @@ func originErrorMessage(r *http.Request) string {
 	return fmt.Sprintf("The request origin is not allowed. Origin: %s. Host: %s.", origin, r.Host)
 }
 
-func hostWithoutPort(value string) string {
-	host, _, err := net.SplitHostPort(value)
-	if err == nil {
-		return strings.Trim(host, "[]")
+func normalizedHostPort(value, scheme string) (string, string, bool) {
+	parsed, err := url.Parse(scheme + "://" + value)
+	if err != nil || parsed.Host != value || parsed.User != nil {
+		return "", "", false
 	}
-	if strings.Count(value, ":") > 1 {
-		return strings.Trim(value, "[]")
+	host := strings.Trim(strings.ToLower(parsed.Hostname()), ".")
+	if host == "" {
+		return "", "", false
 	}
-	host, _, found := strings.Cut(value, ":")
-	if found {
-		return strings.Trim(host, "[]")
+	port := parsed.Port()
+	if port == "" {
+		if scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
 	}
-	return strings.Trim(value, "[]")
+	number, err := strconv.Atoi(port)
+	if err != nil || number < 1 || number > 65535 {
+		return "", "", false
+	}
+	return host, strconv.Itoa(number), true
 }
 
 func isLocalHost(host string) bool {
 	host = strings.Trim(strings.ToLower(host), ".")
-	if host == "localhost" || host == "0.0.0.0" || host == "::" || host == "::1" {
+	if host == "localhost" {
 		return true
 	}
 	ip := net.ParseIP(host)
@@ -562,16 +491,4 @@ func isLocalHost(host string) bool {
 
 func isHTMX(r *http.Request) bool {
 	return strings.EqualFold(r.Header.Get("HX-Request"), "true")
-}
-
-func htmlText(value string) string {
-	return stdhtml.EscapeString(value)
-}
-
-func htmlAttr(value string) string {
-	return stdhtml.EscapeString(value)
-}
-
-func htmlFragment(value string) string {
-	return value
 }

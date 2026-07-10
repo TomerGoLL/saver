@@ -15,9 +15,23 @@ function updateAuthFields() {
   const bearer = document.querySelector('[data-auth-bearer]')
   if (basic) basic.hidden = mode !== 'basic'
   if (bearer) bearer.hidden = mode !== 'bearer'
-  document.querySelector('#username')?.toggleAttribute('required', mode === 'basic')
-  document.querySelector('#secret')?.toggleAttribute('required', mode === 'basic')
-  document.querySelector('#token')?.toggleAttribute('required', mode === 'bearer')
+  const username = document.querySelector('#username')
+  const secret = document.querySelector('#secret')
+  const token = document.querySelector('#token')
+  username?.toggleAttribute('required', mode === 'basic')
+  secret?.toggleAttribute('required', mode === 'basic')
+  token?.toggleAttribute('required', mode === 'bearer')
+  username?.toggleAttribute('disabled', mode !== 'basic')
+  secret?.toggleAttribute('disabled', mode !== 'basic')
+  token?.toggleAttribute('disabled', mode !== 'bearer')
+}
+
+function resetPlatformPanel() {
+  const panel = document.querySelector('#platform-panel')
+  if (panel) {
+    panel.innerHTML = '<p class="empty-state">Inspect an image to view its available platforms.</p>'
+  }
+  updateDownloadButton()
 }
 
 function updateDownloadButton() {
@@ -42,14 +56,17 @@ document.addEventListener('change', (event) => {
   if (event.target.matches('select[name="platform"]')) updateDownloadButton()
 })
 
+document.addEventListener('input', (event) => {
+  if (!event.target.matches('#reference')) return
+  const inspectButton = document.querySelector('[hx-post="/inspect"]')
+  if (inspectButton) window.htmx?.trigger(inspectButton, 'htmx:abort')
+  resetPlatformPanel()
+})
+
 document.addEventListener('reset', () => {
   window.setTimeout(() => {
-    const panel = document.querySelector('#platform-panel')
-    if (panel) {
-      panel.innerHTML = '<p class="empty-state">Inspect an image to view its available platforms.</p>'
-    }
+    resetPlatformPanel()
     updateAuthFields()
-    updateDownloadButton()
   })
 })
 
