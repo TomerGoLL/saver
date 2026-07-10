@@ -92,7 +92,8 @@ func TestSameOriginAllowsLocalAliases(t *testing.T) {
 		{name: "ipv4 to localhost", host: "localhost:8080", origin: "http://127.0.0.1:8080", allow: true},
 		{name: "ipv6 loopback", host: "[::1]:8080", origin: "http://localhost:8080", allow: true},
 		{name: "different loopback port", host: "127.0.0.1:8080", origin: "http://localhost:5173", allow: false},
-		{name: "null origin to local app", host: "127.0.0.1:8080", origin: "null", allow: false},
+		{name: "null origin to local app", host: "127.0.0.1:8080", origin: "null", allow: true},
+		{name: "null origin to localhost", host: "localhost:8080", origin: "null", allow: true},
 		{name: "null origin to external host", host: "example.com", origin: "null", allow: false},
 		{name: "external", host: "127.0.0.1:8080", origin: "https://attacker.example", allow: false},
 		{name: "external exact host", host: "attacker.example", origin: "http://attacker.example", allow: false},
@@ -115,11 +116,14 @@ func TestSameOriginAllowsLocalAliases(t *testing.T) {
 }
 
 func TestSameOriginRejectsCrossSiteFetchMetadata(t *testing.T) {
-	request := httptest.NewRequest(http.MethodPost, "/inspect", nil)
-	request.Host = "127.0.0.1:8080"
-	request.Header.Set("Sec-Fetch-Site", "cross-site")
-	if sameOrigin(request) {
-		t.Fatal("cross-site request without Origin was allowed")
+	for _, origin := range []string{"", "null", "http://localhost:8080"} {
+		request := httptest.NewRequest(http.MethodPost, "/inspect", nil)
+		request.Host = "127.0.0.1:8080"
+		request.Header.Set("Sec-Fetch-Site", "cross-site")
+		request.Header.Set("Origin", origin)
+		if sameOrigin(request) {
+			t.Fatalf("cross-site request with Origin %q was allowed", origin)
+		}
 	}
 }
 

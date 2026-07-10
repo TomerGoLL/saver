@@ -436,7 +436,10 @@ func sameOrigin(r *http.Request) bool {
 		return true
 	}
 	if origin == "null" {
-		return false
+		// Some local browser contexts serialize a legitimate form origin as
+		// "null". The request is still constrained to a loopback Host above,
+		// and cross-site browser requests have already been rejected.
+		return true
 	}
 	parsed, err := url.Parse(origin)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
